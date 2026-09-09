@@ -22,7 +22,7 @@
  * Configuration:
  * - Modify the MAX constant in the script to control how many comments
  *   are deleted per execution.
- * - Adjust delays (CYCLE_DELAY, SELECT_DELAY, ICON_DELAY, DELETE_DELAY)
+ * - Adjust delays (CYCLE_DELAY, SELECT_DELAY, ICON_DELAY, SELECTION_SETTLE_DELAY, DELETE_DELAY)
  *
  *
  * Troubleshooting:
@@ -47,6 +47,7 @@
   const CYCLE_DELAY = 20000;
   const SELECT_DELAY = 1200;
   const ICON_DELAY = 700;
+  const SELECTION_SETTLE_DELAY = 5000;
   const DELETE_DELAY = 1500;
 
   /**
@@ -59,7 +60,9 @@
    * Required for Bloks UI elements which ignore .click().
    */
   function realClick(element) {
-    element.scrollIntoView({ block: "center" });
+    if (!element) return;
+
+    element.scrollIntoView({ block: "center", inline: "nearest" });
 
     ["mousedown", "mouseup", "click"].forEach((eventType) => {
       element.dispatchEvent(
@@ -71,17 +74,42 @@
         }),
       );
     });
+
+    if (typeof element.click === "function") {
+      element.click();
+    }
+  }
+
+  function getElementText(el) {
+    return (el?.innerText ?? el?.textContent ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
   /**
    * Locates the "Select" control that enables multi-selection mode.
+   * Supports both the older Bloks structure and newer Instagram markup.
    */
   function findSelectButton() {
+    const candidates = [
+      ...document.querySelectorAll(
+        'button, [role="button"], [aria-label], div, span',
+      ),
+    ];
+
+    const modernMatch = candidates.find((el) => {
+      const text = getElementText(el);
+      const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+      return text === "Select" || ariaLabel === "Select";
+    });
+
+    if (modernMatch) return modernMatch;
+
     return [
       ...document.querySelectorAll(
         'div[data-bloks-name="bk.components.Flexbox"]',
       ),
-    ].find((el) => el.innerText?.trim() === "Select");
+    ].find((el) => getElementText(el) === "Select");
   }
 
   /**
@@ -99,11 +127,23 @@
 
   /**
    * Retrieves selectable comment icons (unchecked radio buttons).
+   * Supports both the older Bloks checkboxes and the newer data-testid / mask-image markup.
    */
   function getSelectableIcons() {
-    return document.querySelectorAll(
-      'div[data-bloks-name="ig.components.Icon"][style*="circle__outline"]',
-    );
+    const candidates = [
+      ...document.querySelectorAll(
+        '[data-testid="bulk_action_checkbox"] [role="button"], [aria-label="Toggle checkbox"], [role="button"][aria-label="Toggle checkbox"], div[style*="circle__outline"], div[style*="mask-image"][style*="circle__outline"]',
+      ),
+    ];
+
+    return candidates.filter((el) => {
+      const style = (el.getAttribute("style") || "").toLowerCase();
+      const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+      const isToggleCheckbox = ariaLabel === "Toggle checkbox";
+      const isOutlineIcon = style.includes("circle__outline") || style.includes("circle__outline__24");
+
+      return isToggleCheckbox || isOutlineIcon || el.closest('[data-testid="bulk_action_checkbox"]');
+    });
   }
 
   /**
@@ -135,26 +175,55 @@
   }
 
   /**
-   * Locates the Bloks-level Delete control.
-   * The visible text is not clickable; the parent container is.
+   * Locates the Delete control in the selection bar.
+   * Supports both the older Bloks text nodes and the newer React/button markup.
    */
   function findBloksDeleteButton() {
-    const deleteText = [
+    const candidates = [
       ...document.querySelectorAll(
-        'span[data-bloks-name="bk.components.TextSpan"]',
+        '[role="button"][aria-label="Delete"], button[aria-label="Delete"], [aria-label="Delete"]',
       ),
-    ].find((span) => span.innerText?.trim() === "Delete");
+    ];
 
-    if (!deleteText) return null;
+    const clickable = candidates
+      .filter((el) => {
+        const text = getElementText(el);
+        const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+        const style = (el.getAttribute("style") || "").toLowerCase();
 
-    return deleteText.closest('div[style*="pointer-events: auto"]');
+        const isDelete = ariaLabel === "Delete" || text === "Delete" || text.includes("Delete");
+        const visible = !style.includes("display: none") && !style.includes("visibility: hidden");
+        const interactive = style.includes("pointer-events: auto") || el.getAttribute("role") === "button";
+
+        return isDelete && visible && interactive;
+      })
+      .sort((a, b) => {
+        const aDepth = a.querySelectorAll('[role="button"][aria-label="Delete"]').length;
+        const bDepth = b.querySelectorAll('[role="button"][aria-label="Delete"]').length;
+        return aDepth - bDepth;
+      });
+
+    if (clickable.length) {
+      return clickable[0];
+    }
+
+    const spanDelete = [...document.querySelectorAll("span")].find(
+      (el) => getElementText(el) === "Delete",
+    );
+
+    if (spanDelete) {
+      return spanDelete.closest('[role="button"][aria-label="Delete"], button, [role="button"]') || spanDelete;
+    }
+
+    return null;
   }
 
   /**
-   * Triggers the initial delete action in the Bloks UI.
+   * Triggers the initial delete action in the selection UI.
    */
   async function clickBloksDelete() {
-    await sleep(SELECT_DELAY);
+    console.log("Waiting for Instagram to finish registering the selected comments...");
+    await sleep(SELECTION_SETTLE_DELAY);
 
     const deleteBtn = findBloksDeleteButton();
     if (!deleteBtn) {
@@ -165,12 +234,48 @@
   }
 
   /**
-   * Locates the confirmation button in the React modal dialog.
+   * Locates the confirmation action in the popup dialog.
+   * Instagram is rendering the confirmation as a visible text node and may not use a normal button.
    */
   function findModalDeleteButton() {
-    return [...document.querySelectorAll("button")].find(
-      (btn) => btn.innerText?.trim() === "Delete",
+    const buttonMatch = [...document.querySelectorAll("button")].find(
+      (btn) => getElementText(btn) === "Delete",
     );
+
+    if (buttonMatch) return buttonMatch;
+
+    const candidates = [
+      ...document.querySelectorAll(
+        "button, [role='button'], [role=\"button\"], [aria-label='Delete'], [aria-label=\"Delete\"], div, span",
+      ),
+    ];
+
+    return candidates.find((el) => {
+      const text = getElementText(el);
+      const ariaLabel = (el.getAttribute("aria-label") || "").trim();
+      const style = (el.getAttribute("style") || "").toLowerCase();
+      const className = (el.className || "").toString();
+
+      const isDelete = text === "Delete" || ariaLabel === "Delete";
+      const isVisible = !style.includes("display: none") && !style.includes("visibility: hidden");
+      const isDialogLike = className.includes("_ap3a") || className.includes("_aacp") || className.includes("_aacw");
+
+      return isDelete && isVisible && (isDialogLike || el.getAttribute("role") === "button" || el.tagName === "BUTTON");
+    });
+  }
+
+  function dismissPopupIfPresent() {
+    const okBtn = [...document.querySelectorAll("button")].find(
+      (btn) => getElementText(btn) === "OK",
+    );
+
+    if (okBtn) {
+      realClick(okBtn);
+      console.log("Dismissed Instagram popup: OK");
+      return true;
+    }
+
+    return false;
   }
 
   /**
@@ -186,7 +291,11 @@
 
     modalDeleteBtn.focus();
     await sleep(100);
-    modalDeleteBtn.click();
+    realClick(modalDeleteBtn);
+
+    await sleep(2000);
+    dismissPopupIfPresent();
+    await sleep(1000);
   }
 
   /**
@@ -210,7 +319,9 @@
       console.log(`Cycle ${cycle}: deleted ${deletedCount} comments`);
       cycle++;
 
-      await sleep(CYCLE_DELAY);
+      await sleep(3500);
+      console.log("Waiting for Instagram to finish deleting and refresh the list...");
+      await sleep(CYCLE_DELAY - 3500);
     } catch (error) {
       console.warn("Execution stopped:", error.message);
       break;
