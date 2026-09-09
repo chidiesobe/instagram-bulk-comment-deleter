@@ -49,6 +49,10 @@
   const ICON_DELAY = 700;
   const SELECTION_SETTLE_DELAY = 5000;
   const DELETE_DELAY = 1500;
+  const ERROR_POPUP_CHECK_INTERVAL = 500;
+  const ERROR_POPUP_WAIT = 8000;
+
+  let errorPopupDismissed = false;
 
   /**
    * Utility: async sleep helper.
@@ -63,14 +67,36 @@
     if (!element) return;
 
     element.scrollIntoView({ block: "center", inline: "nearest" });
+    const rect = element.getBoundingClientRect();
+    const clientX = rect.left + rect.width / 2;
+    const clientY = rect.top + rect.height / 2;
 
-    ["mousedown", "mouseup", "click"].forEach((eventType) => {
+    if (typeof PointerEvent === "function") {
+      ["pointerover", "pointerenter", "pointerdown", "pointerup"].forEach((eventType) => {
+        element.dispatchEvent(
+          new PointerEvent(eventType, {
+            view: window,
+            bubbles: true,
+            cancelable: true,
+            pointerId: 1,
+            pointerType: "mouse",
+            isPrimary: true,
+            clientX,
+            clientY,
+          }),
+        );
+      });
+    }
+
+    ["mouseover", "mouseenter", "mousedown", "mouseup", "click"].forEach((eventType) => {
       element.dispatchEvent(
         new MouseEvent(eventType, {
           view: window,
           bubbles: true,
           cancelable: true,
           buttons: 1,
+          clientX,
+          clientY,
         }),
       );
     });
@@ -265,18 +291,61 @@
   }
 
   function dismissPopupIfPresent() {
-    const okBtn = [...document.querySelectorAll("button")].find(
-      (btn) => getElementText(btn) === "OK",
-    );
+    const dialogs = [
+      ...document.querySelectorAll('[role="dialog"], [aria-modal="true"]'),
+    ];
+
+    const errorDialog = dialogs.find((dialog) => {
+      const text = getElementText(dialog);
+      return text.includes("Something went wrong") || text.includes("Try deleting it again");
+    });
+
+    if (!errorDialog) {
+      return false;
+    }
+
+    const searchRoot = errorDialog;
+    const okText = [...searchRoot.querySelectorAll("button, [role='button'], div, span")]
+      .find((el) => getElementText(el).trim() === "OK");
+    const okBtn = okText?.closest("button, [role='button']") || okText;
 
     if (okBtn) {
+      errorPopupDismissed = true;
+      okBtn.focus?.();
       realClick(okBtn);
+      if (okText && okText !== okBtn) {
+        realClick(okText);
+      }
       console.log("Dismissed Instagram popup: OK");
       return true;
     }
 
     return false;
   }
+
+  async function waitForErrorPopupAndDismiss(timeout = ERROR_POPUP_WAIT) {
+    const startedAt = Date.now();
+
+    while (Date.now() - startedAt < timeout) {
+      if (dismissPopupIfPresent()) {
+        await sleep(1000);
+        return true;
+      }
+
+      await sleep(ERROR_POPUP_CHECK_INTERVAL);
+    }
+
+    return false;
+  }
+
+  const popupMonitor = setInterval(() => {
+    if (window.__STOP_IG_BULK_DELETE__) {
+      clearInterval(popupMonitor);
+      return;
+    }
+
+    dismissPopupIfPresent();
+  }, ERROR_POPUP_CHECK_INTERVAL);
 
   /**
    * Confirms deletion in the modal dialog.
@@ -293,9 +362,11 @@
     await sleep(100);
     realClick(modalDeleteBtn);
 
-    await sleep(2000);
-    dismissPopupIfPresent();
-    await sleep(1000);
+    return waitForErrorPopupAndDismiss();
+  }
+
+  async function dismissPopupAfterError() {
+    return waitForErrorPopupAndDismiss();
   }
 
   /**
@@ -314,7 +385,14 @@
       }
 
       await clickBloksDelete();
-      await confirmFinalDelete();
+      errorPopupDismissed = false;
+      const deleteProblemShown = await confirmFinalDelete();
+
+      if (deleteProblemShown || errorPopupDismissed) {
+        console.warn("Instagram reported a delete problem. Dismissed it and continuing...");
+        await sleep(CYCLE_DELAY);
+        continue;
+      }
 
       console.log(`Cycle ${cycle}: deleted ${deletedCount} comments`);
       cycle++;
@@ -323,6 +401,12 @@
       console.log("Waiting for Instagram to finish deleting and refresh the list...");
       await sleep(CYCLE_DELAY - 3500);
     } catch (error) {
+      if (await dismissPopupAfterError()) {
+        console.warn("Instagram reported a delete problem. Continuing with the next cycle...");
+        await sleep(CYCLE_DELAY);
+        continue;
+      }
+
       console.warn("Execution stopped:", error.message);
       break;
     }
